@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from itertools import combinations, product
 from pathlib import Path
 
-from .policy import Task, nonnegative
+from .policy import Task, nonnegative, positive
 
 
 @dataclass(frozen=True)
@@ -22,6 +22,14 @@ class Forecast:
     @property
     def total_completion(self):
         return sum(self.completion.values())
+
+
+def _resize_overhead(task, old_train, new_train) -> float:
+    return (
+        task.reconfigure_seconds
+        if tuple(old_train) != tuple(new_train)
+        else min(task.reconfigure_seconds, task.switch_seconds)
+    )
 
 
 def forecast(tasks, remaining, slots, *, expand=False, overhead=0.0):
@@ -90,13 +98,11 @@ def forecast(tasks, remaining, slots, *, expand=False, overhead=0.0):
                     target = {"gen": tuple(range(task.rollout.limit)), "train": tuple(range(task.train.limit))}
                     current_seconds = task.step_seconds((len(allocation[name]["gen"]), len(allocation[name]["train"])))
                     target_seconds = task.step_seconds((len(target["gen"]), len(target["train"])))
-                    if (
-                        target != allocation[name]
-                        and todo[name] * (current_seconds - target_seconds) > task.reconfigure_seconds
-                    ):
+                    expand_cost = _resize_overhead(task, allocation[name]["train"], target["train"])
+                    if target != allocation[name] and todo[name] * (current_seconds - target_seconds) > expand_cost:
                         allocation[name] = target
                         # Reconfiguration occupies the safe boundary, before the next G phase.
-                        ready[name] = now + task.reconfigure_seconds
+                        ready[name] = now + expand_cost
                         running[name] = ready[name]
                         phase[name] = "resize"
     return Forecast(completed)
@@ -136,6 +142,12 @@ class ResidentPolicy:
         self.storage = storage
         self.audit_path = audit_path
         self.started = None
+        self.started_unix = positive(config["started_unix"], "started_unix") if "started_unix" in config else None
+        self.online = config.get("online", False)
+        if type(self.online) is not bool:
+            raise ValueError("Resident online must be a boolean")
+        if self.online and self.started_unix is None:
+            raise ValueError("Online resident scheduling requires the submission epoch")
         self.admitted = set()
         self.handled = set()
         self.inflight = None
@@ -180,13 +192,36 @@ class ResidentPolicy:
         self.handled.add((name, packet["completed_step"]))
         self._audit({"task": name, **decision})
 
+    def _has_reducible_active_peer(self, active) -> bool:
+        for peer in active:
+            allocation = self._read(peer, "allocation")
+            if allocation is None:
+                return True
+            task = self.tasks[peer]
+            if len(allocation["train"]) > task.train.request:
+                return True
+        return False
+
     def tick(self, num_uninited_jobs):
         if num_uninited_jobs:
+            if self.online:
+                for name in self.admitted:
+                    packet = self._read(name, "boundary")
+                    if packet is not None and (name, packet["completed_step"]) not in self.handled:
+                        if packet["completed_step"] > self.tasks[name].total_steps:
+                            raise ValueError("Resident progress exceeds the declared workload")
+                        self._reply(name, packet, reason="drain-for-online-init")
             return
         if self.started is None:
             self.started = time.monotonic()
-        elapsed = time.monotonic() - self.started
-        visible = [name for name in self.tasks if self.arrivals[name] <= elapsed and not self._completed(name)]
+        elapsed = time.monotonic() - self.started if self.started_unix is None else time.time() - self.started_unix
+        visible = [
+            name
+            for name in self.tasks
+            if self.arrivals[name] <= elapsed
+            and not self._completed(name)
+            and (not self.online or self._read(name, "allocation") is not None)
+        ]
         if self.inflight is not None:
             name, target = self.inflight
             if self._read(name, "allocation") == {pool: list(ids) for pool, ids in target.items()}:
@@ -195,7 +230,11 @@ class ResidentPolicy:
                     self._admit(peer)
         active = sorted(name for name in self.admitted if not self._completed(name))
         for name in visible:
-            if name not in self.admitted and (not active or self.mode == "phase"):
+            if name not in self.admitted and (
+                not active
+                or self.mode == "phase"
+                or (self.mode == "benefit" and not self._has_reducible_active_peer(active))
+            ):
                 self._admit(name)
                 active.append(name)
         packets = {name: self._read(name, "boundary") for name in active}
@@ -215,7 +254,7 @@ class ResidentPolicy:
                 target = {"gen": list(range(task.rollout.limit)), "train": list(range(task.train.limit))}
                 old = task.step_seconds((len(current["gen"]), len(current["train"])))
                 new = task.step_seconds((len(target["gen"]), len(target["train"])))
-                gain = remaining * (old - new) - task.reconfigure_seconds
+                gain = remaining * (old - new) - _resize_overhead(task, current["train"], target["train"])
                 self._reply(
                     name, packet, target if gain > self.margin else None, reason="expand", predicted_saving=gain
                 )
@@ -239,15 +278,20 @@ class ResidentPolicy:
                 continue
             baseline = forecast(self.tasks, steps, allocations)
             candidates = []
-            memberships = [
-                [
-                    list(slots)
-                    for count in component.seconds
-                    if count <= len(current[pool])
-                    for slots in combinations(sorted(current[pool]), count)
-                ]
-                for pool, component in (("gen", task.rollout), ("train", task.train))
-            ]
+            memberships = []
+            for pool, component in (("gen", task.rollout), ("train", task.train)):
+                capacity = max(
+                    getattr(peer, "rollout" if pool == "gen" else "train").limit for peer in self.tasks.values()
+                )
+                available = set(range(capacity))
+                memberships.append(
+                    [
+                        list(slots)
+                        for count in component.seconds
+                        if component.request <= count <= component.limit
+                        for slots in combinations(sorted(available), count)
+                    ]
+                )
             for gen_slots, train_slots in product(*memberships):
                 target = {"gen": gen_slots, "train": train_slots}
                 if target == current:
@@ -257,7 +301,7 @@ class ResidentPolicy:
                     steps,
                     {**allocations, name: target},
                     expand=True,
-                    overhead=task.reconfigure_seconds,
+                    overhead=_resize_overhead(task, current["train"], train_slots),
                 )
                 deadline_ok = all(
                     self.tasks[job].deadline is None or elapsed + seconds <= self.tasks[job].deadline
@@ -293,7 +337,9 @@ class ResidentPolicy:
                 name,
                 packet,
                 target if accept else None,
-                reason="shrink-admit",
+                reason="shrink-admit"
+                if any(len(target[pool]) < len(current[pool]) for pool in ("gen", "train"))
+                else "reclaim-rebalance",
                 predicted_saving=gain,
                 baseline_completion=baseline.completion,
                 candidate_completion=changed.completion,

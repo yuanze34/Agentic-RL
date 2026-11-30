@@ -76,15 +76,22 @@ class WeaveSchedulerClient:
                 raise TimeoutError(f"Timed out waiting for {key} to contain {expected!r}; last value={value!r}")
             time.sleep(self.config.poll_interval)
 
-    def register_and_wait_for_init(self) -> None:
+    def register(self) -> None:
         job = self.config.job_name
         self._set(f"{job}:status", "created")
         self._set(f"{job}:gpus_per_gen_worker", self.config.gpus_per_gen_worker)
         self._set(f"{job}:gen_gpu_list", ",".join(map(str, self.config.gen_gpu_list)))
         self._set(f"{job}:train_gpu_list", ",".join(map(str, self.config.train_gpu_list)))
         self._publish(f"{job}:created")
+
+    def wait_for_init(self) -> None:
+        job = self.config.job_name
         init_timeout = self.config.init_wait_timeout
         self.wait_key(f"{job}:status", "initializing", timeout=init_timeout)
+
+    def register_and_wait_for_init(self) -> None:
+        self.register()
+        self.wait_for_init()
 
     def finish_init(self) -> None:
         job = self.config.job_name

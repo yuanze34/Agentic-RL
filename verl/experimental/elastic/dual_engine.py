@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -56,20 +57,40 @@ class DualEngineSlot:
         self.prepared = (index, version)
         return self.prepared
 
-    async def publish(self, task: str, step: int, weights: dict, signature: str):
+    async def publish(
+        self,
+        task: str,
+        step: int,
+        weights: dict,
+        signature: str,
+        prepare: bool = True,
+        preserve_standby: bool = False,
+    ):
         version = ModelVersion(task, step)
         async with self._control:
             self._healthy()
             if signature != self.signature:
                 raise ValueError("Tasks sharing a dual Engine slot must have compatible model and rollout layouts")
-            if not weights:
+            if not weights or (
+                isinstance(weights, dict)
+                and weights.get("__packed_cpu_image__") is True
+                and (weights.get("size", 0) <= 0 or not weights.get("metadata"))
+            ):
                 raise ValueError("A full weight image must not be empty")
             if task in self.images and step <= self.images[task][0]:
                 raise ValueError("Weight publication must advance the task model version")
             self.images[task] = (step, weights)
+            index = 0 if self.active is None else 1 - self.active
+            if not prepare or (
+                preserve_standby
+                and self.prepared is not None
+                and self.prepared[0] == index
+                and self.prepared[1].task != task
+            ):
+                return {"prepare_seconds": 0.0, "prepared": False, "task": task, "step": step}
             started = time.monotonic()
             await self._prepare(version)
-            return {"prepare_seconds": time.monotonic() - started, "task": task, "step": step}
+            return {"prepare_seconds": time.monotonic() - started, "prepared": True, "task": task, "step": step}
 
     async def activate(self, task: str, step: int):
         version = ModelVersion(task, step)
@@ -123,11 +144,46 @@ class DualEngineSlot:
             # CPU preparation on the other engine while no second model is awake.
             self.leased = False
 
-    async def generate(self, task: str, step: int, **kwargs):
+    def _generation_index(self, task: str, step: int) -> int:
         self._healthy()
         if not self.leased or self.current != ModelVersion(task, step) or self.active is None:
             raise RuntimeError("Generation task/version does not match the slot lease")
-        index = self.active
+        return self.active
+
+    async def migrate_requests(self, task: str, step: int, request_ids: list[str]):
+        if any(not isinstance(request, str) or not request for request in request_ids):
+            raise ValueError("Migration request IDs must be nonempty strings")
+        if len(set(request_ids)) != len(request_ids):
+            raise ValueError("Migration request IDs must be distinct")
+        async with self._control:
+            index = self._generation_index(task, step)
+            try:
+                await self.engines[index].migrate_requests(request_ids)
+            except BaseException as error:
+                self.failed = f"migration for {task}@{step} failed: {error}"
+                logger.exception("Dual Engine migration failed; generation is disabled")
+                raise
+
+    async def wait_for_requests_to_drain(self, task: str, step: int, timeout: float = 120):
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("Migration drain timeout must be finite and positive")
+        async with self._control:
+            index = self._generation_index(task, step)
+            deadline = time.monotonic() + timeout
+            try:
+                await asyncio.wait_for(self.engines[index].wait_for_requests_to_drain(), timeout)
+                while self.inflight:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Dual Engine generation RPCs did not drain after request migration")
+                    await asyncio.sleep(min(0.01, remaining))
+            except BaseException as error:
+                self.failed = f"drain for {task}@{step} failed: {error}"
+                logger.exception("Dual Engine request drain failed; generation is disabled")
+                raise
+
+    async def generate(self, task: str, step: int, **kwargs):
+        index = self._generation_index(task, step)
         self.inflight += 1
         try:
             output = await self.engines[index].generate(**kwargs)
@@ -147,6 +203,7 @@ class DualEngineSlot:
                 "inflight": self.inflight,
                 "failed": self.failed,
                 "published_tasks": sorted(self.images),
+                "published_steps": {task: image[0] for task, image in self.images.items()},
                 "history": list(self.history),
                 "engines": [await engine.status() for engine in self.engines],
             }
@@ -167,6 +224,12 @@ class RayEngine:
 
     async def generate(self, **kwargs):
         return await self.server.generate.remote(**kwargs)
+
+    async def migrate_requests(self, request_ids):
+        return await self.server.migrate_requests.remote(request_ids)
+
+    async def wait_for_requests_to_drain(self):
+        return await self.server.wait_for_requests_to_drain.remote()
 
     async def status(self):
         return await self.server.image_status.remote()
@@ -270,10 +333,10 @@ class SharedDualEngineSlot:
                 await self.close()
                 raise
 
-    async def publish(self, *args):
+    async def publish(self, *args, **kwargs):
         if self.slot is None:
             raise RuntimeError("Dual Engine slot is not initialized")
-        return await self.slot.publish(*args)
+        return await self.slot.publish(*args, **kwargs)
 
     async def activate(self, *args):
         if self.slot is None:
@@ -289,6 +352,16 @@ class SharedDualEngineSlot:
         if self.slot is None:
             raise RuntimeError("Dual Engine slot is not initialized")
         return await self.slot.generate(*args, **kwargs)
+
+    async def migrate_requests(self, *args):
+        if self.slot is None:
+            raise RuntimeError("Dual Engine slot is not initialized")
+        return await self.slot.migrate_requests(*args)
+
+    async def wait_for_requests_to_drain(self, *args):
+        if self.slot is None:
+            raise RuntimeError("Dual Engine slot is not initialized")
+        return await self.slot.wait_for_requests_to_drain(*args)
 
     async def status(self):
         if self.slot is None:

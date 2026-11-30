@@ -8,13 +8,15 @@ from verl.experimental.elastic.dual_engine_manager import (
     DualEngineManager,
 )
 from verl.trainer.ppo.utils import Role
-from verl.trainer.ppo.v1.trainer_base import PPOTrainer, register_trainer
+from verl.trainer.ppo.v1.trainer_base import register_trainer
 from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode
 from verl.trainer.ppo.v1.trainer_weave import PPOTrainerWeaveSeparate
 
 
 @register_trainer("dual_engine_separate")
 class PPOTrainerDualEngine(PPOTrainerWeaveSeparate):
+    _deferred_tenant_weight_sync = False
+
     def __init__(self, config):
         if config.trainer.v1.weave.migration.enabled:
             raise ValueError("Dual Engine rollout currently requires request migration disabled")
@@ -36,13 +38,13 @@ class PPOTrainerDualEngine(PPOTrainerWeaveSeparate):
             if role in self.role_worker_mapping:
                 self.role_worker_mapping[role] = ray.remote(DualEngineActorWorker)
 
-    def _create_llm_server_manager(self, resource_pool, name_suffix):
+    def _build_llm_server_manager_now(self, resource_pool, name_suffix):
         return DualEngineManager(self.config)
 
     def _setup(self):
         # Avoid SeparateAsync._setup, which would create per-task hybrid and
         # standalone engines in addition to the shared slot pool.
-        PPOTrainer._setup(self)
+        PPOTrainerWeaveSeparate._run_parallel_disagg_setup(self)
         self.standalone_server_manager = self.llm_server_manager
         self.checkpoint_manager = DualEngineCheckpointManager(self.actor_rollout_wg, self.llm_server_manager)
         self.standalone_checkpoint_manager = self.checkpoint_manager

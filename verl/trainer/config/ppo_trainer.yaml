@@ -282,6 +282,12 @@ trainer:
         check_interval: 1.0
         min_elapsed: 5.0
         drain_timeout: 120.0
+        switch_overhead_seconds: 0.8
+        recompute_factor: 0.15
+        abort_overhead_seconds: 0.2
+        min_net_benefit_seconds: 1.0
+        slo_budget_seconds: null
+        owner_train_seconds: 0.0
 
     # Independent SOW task-1 safe-boundary restart protocol.
     elastic:

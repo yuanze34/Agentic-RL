@@ -17,7 +17,7 @@ from verl.checkpoint_engine.base import CheckpointEngineManager
 from verl.experimental.elastic.resident import ResidentTrainingPool
 from verl.experimental.elastic.storage import read_json, write_json
 from verl.experimental.weave.protocol import Phase
-from verl.trainer.ppo.v1.trainer_base import PPOTrainer, register_trainer
+from verl.trainer.ppo.v1.trainer_base import register_trainer
 from verl.trainer.ppo.v1.trainer_elastic import PPOTrainerElasticSeparate
 from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode, PPOTrainerSeparateAsync
 from verl.trainer.ppo.v1.trainer_weave import PPOTrainerWeaveSeparate
@@ -61,6 +61,8 @@ def completion_dependencies(value, job_name):
 class PPOTrainerElasticResident(PPOTrainerElasticSeparate):
     """Retain the driver and vLLM engines; replace only the active training group."""
 
+    _supports_request_migration = False
+
     def __init__(self, config):
         resident = config.trainer.v1.elastic.resident
         self.train_capacity = config.trainer.n_gpus_per_node
@@ -81,7 +83,7 @@ class PPOTrainerElasticResident(PPOTrainerElasticSeparate):
             raise ValueError("Resident resizing does not yet support distillation workers")
         if config.actor_rollout_ref.actor.strategy != "fsdp":
             raise ValueError("Resident resizing currently requires FSDP1")
-        if config.trainer.v1.weave.migration.enabled:
+        if config.trainer.v1.weave.migration.enabled and not self._supports_request_migration:
             raise ValueError("Resident resizing requires request migration disabled")
         validate_resize(resident.train_dp, resident.rollout_dp, self.train_capacity, self.rollout_capacity)
         if resident.get("state_transfer", "disk") not in ("disk", "memory"):
@@ -139,7 +141,7 @@ class PPOTrainerElasticResident(PPOTrainerElasticSeparate):
         )
         return {self._resident_role: group}
 
-    def _create_llm_server_manager(self, resource_pool, name_suffix):
+    def _build_llm_server_manager_now(self, resource_pool, name_suffix):
         config = deepcopy(self.config)
         with open_dict(config.actor_rollout_ref.rollout):
             config.actor_rollout_ref.rollout.n_gpus_per_node = self.rollout_capacity
@@ -154,7 +156,7 @@ class PPOTrainerElasticResident(PPOTrainerElasticSeparate):
         return omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
 
     def _setup(self):
-        PPOTrainer._setup(self)
+        PPOTrainerWeaveSeparate._run_parallel_disagg_setup(self)
         self.standalone_server_manager = self.llm_server_manager
         self.standalone_checkpoint_manager = self.checkpoint_manager
         self.current_mode = HybridEngineMode.TRAINER
@@ -163,7 +165,7 @@ class PPOTrainerElasticResident(PPOTrainerElasticSeparate):
         try:
             self.checkpoint_manager.update_weights(self.global_steps)
             self._remove_standalone_replicas(self.standalone_server_manager.get_replicas())
-            self.checkpoint_manager.suspend_tenant_replicas()
+            self._suspend_initial_rollout()
             if self.shared_slots:
                 self._publish_allocation()
             self.weave_client.finish_init()
@@ -175,6 +177,18 @@ class PPOTrainerElasticResident(PPOTrainerElasticSeparate):
         except BaseException:
             self.weave_client.crash()
             raise
+
+    def _suspend_initial_rollout(self):
+        self.checkpoint_manager.suspend_tenant_replicas()
+
+    def _prepare_added_rollout_slots(self):
+        self.checkpoint_manager.update_weights(
+            self.global_steps,
+            wake_weights_only=True,
+            resume_after_update=False,
+        )
+        self.checkpoint_manager.wake_up_replicas(tags=["kv_cache"])
+        self.checkpoint_manager.suspend_tenant_replicas()
 
     def _selected_workers(self, worker_ids):
         selected = [slot for slot in self.rollout_slots if slot in worker_ids]
@@ -313,13 +327,7 @@ class PPOTrainerElasticResident(PPOTrainerElasticSeparate):
         self.active_rollout_dp = rollout_dp
         self._set_active_transport()
         if added_rollout:
-            self.checkpoint_manager.update_weights(
-                self.global_steps,
-                wake_weights_only=True,
-                resume_after_update=False,
-            )
-            self.checkpoint_manager.wake_up_replicas(tags=["kv_cache"])
-            self.checkpoint_manager.suspend_tenant_replicas()
+            self._prepare_added_rollout_slots()
         if self.shared_slots:
             self._publish_allocation()
             self.weave_client.release_gpus(Phase.UPDATE, self.weave_client.config.gen_device_affinity, rollout_slots)

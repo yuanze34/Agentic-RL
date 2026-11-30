@@ -23,8 +23,9 @@ class PhasePolicy(FCFSPolicy):
         max_wait_seconds: float = 30,
         metadata_path: Path | None = None,
         resident_policy: ResidentPolicy | None = None,
+        min_concurrency_ratio: float = 1.0,
     ):
-        super().__init__(storage, 1.0)
+        super().__init__(storage, min_concurrency_ratio)
         self.metadata = metadata
         self.max_wait_seconds = max_wait_seconds
         self.arrivals: dict[tuple[str, Phase | None], float] = {}
@@ -170,19 +171,23 @@ def main():
     parser.add_argument("--gen-gpus", type=int, required=True)
     parser.add_argument("--train-gpus", type=int, required=True)
     parser.add_argument("--resident-policy", type=Path)
+    parser.add_argument("--dynamic-jobs", action="store_true")
+    parser.add_argument("--ratio", type=float, default=1.0)
     args = parser.parse_args()
     metadata = read_json(args.metadata)
     storage = redis.Redis(host=args.host, port=args.port, decode_responses=True)
     scheduler = Scheduler(
         storage,
         SchedulerConfig(
-            num_jobs=len(metadata),
+            num_jobs=0 if args.dynamic_jobs else len(metadata),
             gen_device_affinity="WEAVE_GEN",
             train_device_affinity="WEAVE_TRAIN",
             gen_device_ids=list(range(args.gen_gpus)),
             train_device_ids=list(range(args.train_gpus)),
             mapping_file=str(args.mapping),
+            min_concurrency_ratio=args.ratio,
             placements=read_json(args.placements),
+            dynamic_jobs=args.dynamic_jobs,
         ),
     )
     resident_policy = (
@@ -195,7 +200,11 @@ def main():
         else None
     )
     scheduler.select_policy = PhasePolicy(
-        storage, metadata, metadata_path=args.metadata, resident_policy=resident_policy
+        storage,
+        metadata,
+        metadata_path=args.metadata,
+        resident_policy=resident_policy,
+        min_concurrency_ratio=args.ratio,
     )
     scheduler.run()
 
