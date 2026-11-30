@@ -53,6 +53,7 @@ class WeaveSchedulerClient:
                 raise RuntimeError("WEAVE mode requires the `redis` Python package.") from exc
             storage = redis.Redis(host=config.host, port=config.port, db=0, decode_responses=True)
         self.storage = storage
+        self.phase_progress = None
         self.step_counter = {Phase.GENERATE: 0, Phase.TRAIN: 0}
 
     def _publish(self, message: str) -> None:
@@ -102,6 +103,8 @@ class WeaveSchedulerClient:
         key = f"{self.config.job_name}:{phase.value}:status"
         self._set(key, "pending", nx=True)
         self.wait_key(key, "running")
+        if self.phase_progress is not None:
+            self.phase_progress("gen" if phase == Phase.GENERATE else "train", True)
         logger.info("WEAVE admitted %s phase for %s", phase.value, self.config.job_name)
 
     def get_allocated_generate_workers(self) -> list[int]:
@@ -126,6 +129,8 @@ class WeaveSchedulerClient:
         self._publish(f"{self.config.job_name}:{phase.value}:release_gpu[{payload}]")
 
     def release_generate_workers(self, worker_ids: list[int] | None = None) -> None:
+        if self.phase_progress is not None:
+            self.phase_progress("train", False)
         width = self.config.gpus_per_gen_worker
         allowed_workers = None if worker_ids is None else set(worker_ids)
         for start in range(0, len(self.config.gen_gpu_list), width):
@@ -141,12 +146,18 @@ class WeaveSchedulerClient:
         self._publish(f"{self.config.job_name}:completed")
 
     def wait_for_weight_update(self) -> None:
+        if self.phase_progress is not None:
+            self.phase_progress("sync", False)
         key = f"{self.config.job_name}:update:status"
         self._set(key, "pending")
         self._publish(f"{self.config.job_name}:update:ready")
         self.wait_key(key, "running")
+        if self.phase_progress is not None:
+            self.phase_progress("sync", True)
 
     def finish_weight_update(self) -> None:
+        if self.phase_progress is not None:
+            self.phase_progress("boundary", False)
         self.release_gpus(Phase.UPDATE, self.config.gen_device_affinity, self.config.gen_gpu_list)
         self._publish(f"{self.config.job_name}:update:done")
 

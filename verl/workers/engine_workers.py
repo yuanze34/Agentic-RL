@@ -284,6 +284,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
             # update
             output_lst = []
             total_num_iterations = data.shape[0] // mini_batch_size_per_gpu * epochs
+            report_work = getattr(self, "mini_batch_progress", None)
+            if report_work is not None:
+                report_work(0, total_num_iterations)
 
             for batch_idx, mini_batch_td in enumerate(dataloader):
                 maybe_fix_3d_position_ids(mini_batch_td)
@@ -309,6 +312,8 @@ class TrainingWorker(Worker, DistProfilerExtension):
                 )
                 actor_output = self.train_batch(mini_batch_td)
                 output_lst.append(actor_output)
+                if report_work is not None:
+                    report_work(batch_idx + 1, total_num_iterations)
                 # Advance the profiler schedule once per mini-batch. No-op unless a
                 # torch profiler schedule (wait/warmup/active/repeat) is active.
                 self.profiler.step()

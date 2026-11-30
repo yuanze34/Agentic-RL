@@ -5,8 +5,10 @@ from __future__ import annotations
 import gc
 import hashlib
 import io
+import json
 import logging
 import os
+import time
 import weakref
 from copy import deepcopy
 
@@ -53,6 +55,25 @@ def release_retired_module_tensors(module):
 
 
 class ResidentDetachActorWorker(ElasticDetachActorWorker):
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def resident_enable_work_reports(self, host, port, job_name):
+        import redis
+
+        storage = redis.Redis(host=host, port=port)
+        report = {}
+
+        def publish(done, total):
+            now = time.time()
+            if done == 0:
+                phase = json.loads(storage.get(f"{job_name}:resident:progress") or "{}")
+                report.clear()
+                if phase.get("stage") == "train" and phase.get("active"):
+                    report.update(revision=phase["revision"], step=phase["step"], stage="train", start=now)
+            if report:
+                storage.set(f"{job_name}:resident:work", json.dumps(dict(report, done=done, total=total, at=now)))
+
+        self.actor.mini_batch_progress = publish
+
     def __init__(self):
         Worker.__init__(self)
         self.actor = None

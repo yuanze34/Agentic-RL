@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 import time
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from itertools import combinations, product
 from pathlib import Path
@@ -24,7 +26,46 @@ class Forecast:
         return sum(self.completion.values())
 
 
-def forecast(tasks, remaining, slots, *, expand=False, overhead=0.0):
+def stage_key(stage, slots):
+    sizes = (len(slots["gen"]), len(slots["train"])) if stage == "sync" else (len(slots[stage]),)
+    return (stage, *sizes)
+
+
+def stage_cost(task, stage, slots, estimates):
+    key = stage_key(stage, slots)
+    if stage == "sync":
+        default = task.switch_seconds
+    else:
+        default = (task.rollout if stage == "gen" else task.train).seconds[key[1]]
+    return estimates.get((task.name, *key), default)
+
+
+def step_cost(task, slots, estimates):
+    stages = ("gen", "train", "sync") if estimates else ("gen", "train")
+    return sum(stage_cost(task, stage, slots, estimates) for stage in stages)
+
+
+def held_pools(stage, active):
+    if stage == "sync":
+        return ("train", "gen") if active else ("train",)
+    return (stage,) if active else ()
+
+
+def residual_seconds(duration, elapsed, samples, work):
+    if work is not None:
+        done, total, age, silent = work
+        if 0 < done < total:
+            per_unit = (age - silent) / done
+            return max(per_unit * (total - done) - silent, per_unit, silent, 0.001)
+    survivors = [sample - elapsed for sample in samples if sample > elapsed]
+    if survivors:
+        return sum(survivors) / len(survivors)
+    return max(duration - elapsed, 0.25 * max(duration, elapsed), 0.001)
+
+
+def forecast(
+    tasks, remaining, slots, *, expand=False, overhead=0.0, progress=None, resize=None, estimates=None, residuals=None
+):
     """Simulate finite G/T/sync phases, including both-pool weight-sync leases."""
     names = sorted(remaining)
     if any(remaining[name] < 0 for name in names):
@@ -32,32 +73,50 @@ def forecast(tasks, remaining, slots, *, expand=False, overhead=0.0):
     allocation = {name: {pool: tuple(ids) for pool, ids in slots[name].items()} for name in names}
     todo = dict(remaining)
     phase = {name: "gen" for name in names}
-    ready = {name: overhead for name in names}
+    now = overhead if resize is None else 0.0
+    estimates = estimates or {}
+    ready = dict.fromkeys(names, now)
     running = {}
     owners = {"gen": {}, "train": {}}
-    completed = {name: overhead for name in names if not todo[name]}
-    now = overhead
+    completed = {name: now for name in names if not todo[name]}
+    blocked = set()
+    if resize is not None:
+        resizing, previous_train, pending = resize
+        phase[resizing] = "acquire_resize"
+        owners["train"].update(dict.fromkeys(previous_train, resizing))
+        blocked.update(pending)
+
+    def phase_seconds(name):
+        return stage_cost(tasks[name], phase[name], allocation[name], estimates)
+
+    for name, (stage, active, elapsed) in (progress or {}).items():
+        phase[name] = stage
+        for pool in held_pools(stage, active):
+            for slot in allocation[name][pool]:
+                if slot in owners[pool]:
+                    raise ValueError("Conflicting resident progress leases")
+                owners[pool][slot] = name
+        if active:
+            running[name] = now + (residuals or {}).get(name, max(0.0, phase_seconds(name) - elapsed))
     while len(completed) < len(names):
         candidates = sorted(
-            (name for name in names if name not in completed and name not in running),
-            key=lambda name: (phase[name] != "sync", ready[name], name),
+            (name for name in names if name not in completed and name not in running and name not in blocked),
+            key=lambda name: (phase[name] != "acquire_resize", phase[name] != "sync", ready[name], name),
         )
         for name in candidates:
             pools = ("gen",) if phase[name] in ("gen", "sync") else ("train",)
+            if phase[name] == "acquire_resize":
+                pools = ("gen", "train")
             if any(owners[pool].get(slot) not in (None, name) for pool in pools for slot in allocation[name][pool]):
                 continue
             for pool in pools:
                 for slot in allocation[name][pool]:
                     owners[pool][slot] = name
-            task = tasks[name]
-            duration = (
-                task.switch_seconds
-                if phase[name] == "sync"
-                else getattr(task, "rollout" if phase[name] == "gen" else "train").seconds[
-                    len(allocation[name][phase[name]])
-                ]
-            )
-            running[name] = now + duration
+            if phase[name] == "acquire_resize":
+                phase[name] = "resize"
+                running[name] = now + overhead
+            else:
+                running[name] = now + phase_seconds(name)
         if not running:
             raise RuntimeError("Phase forecast deadlocked")
         now = min(running.values())
@@ -67,6 +126,9 @@ def forecast(tasks, remaining, slots, *, expand=False, overhead=0.0):
             del running[name]
             old_phase = phase[name]
             if old_phase == "resize":
+                for pool in owners:
+                    owners[pool] = {slot: owner for slot, owner in owners[pool].items() if owner != name}
+                blocked.clear()
                 phase[name] = "gen"
                 ready[name] = now
                 continue
@@ -88,8 +150,8 @@ def forecast(tasks, remaining, slots, *, expand=False, overhead=0.0):
                 if expand and all(peer == name or peer in completed for peer in names):
                     task = tasks[name]
                     target = {"gen": tuple(range(task.rollout.limit)), "train": tuple(range(task.train.limit))}
-                    current_seconds = task.step_seconds((len(allocation[name]["gen"]), len(allocation[name]["train"])))
-                    target_seconds = task.step_seconds((len(target["gen"]), len(target["train"])))
+                    current_seconds = step_cost(task, allocation[name], estimates)
+                    target_seconds = step_cost(task, target, estimates)
                     if (
                         target != allocation[name]
                         and todo[name] * (current_seconds - target_seconds) > task.reconfigure_seconds
@@ -107,6 +169,14 @@ class ResidentPolicy:
 
     @staticmethod
     def validate(config, physical_tasks=None):
+        for flag in ("tail_progress", "online_ewma", "overlap_resize"):
+            if type(config.get(flag, False)) is not bool:
+                raise ValueError(f"resident {flag} must be a boolean")
+        alpha = config.get("ewma_alpha", 0.5)
+        if type(alpha) not in (int, float) or not 0 < alpha <= 1:
+            raise ValueError("resident ewma_alpha must be in (0, 1]")
+        if config.get("prediction_mode", "profile") not in ("profile", "task_progress"):
+            raise ValueError("resident prediction_mode must be profile or task_progress")
         if config["mode"] not in ("benefit", "phase", "wait"):
             raise ValueError("Resident scheduling mode must be benefit, phase or wait")
         tasks = {raw["job_name"]: Task.parse(raw, command=["resident"]) for raw in config["jobs"]}
@@ -133,6 +203,13 @@ class ResidentPolicy:
     def __init__(self, config, storage, *, audit_path: Path | None = None):
         self.tasks, self.arrivals, self.margin = self.validate(config)
         self.mode = config["mode"]
+        self.prediction_mode = config.get("prediction_mode", "profile")
+        self.tail = config.get("tail_progress", False)
+        self.ewma = config.get("online_ewma", False)
+        self.overlap = config.get("overlap_resize", False)
+        self.alpha = config.get("ewma_alpha", 0.5)
+        self.estimates = {}
+        self.samples = defaultdict(lambda: deque(maxlen=32))
         self.storage = storage
         self.audit_path = audit_path
         self.started = None
@@ -148,6 +225,83 @@ class ResidentPolicy:
 
     def _completed(self, name):
         return self.storage.get(f"{name}:status") in ("completed", b"completed")
+
+    def _peer_progress(self, name, revision, steps, allocations):
+        peers = [peer for peer in steps if peer != name and peer in self.admitted]
+        if not (self.tail or self.prediction_mode == "task_progress") or not peers:
+            return {}
+        packets = self.storage.mget([f"{peer}:resident:progress" for peer in peers])
+        now = time.time()
+        progress = {}
+        for peer, raw in zip(peers, packets, strict=True):
+            if raw is None:
+                continue
+            try:
+                report = json.loads(raw)
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if (
+                isinstance(report, dict)
+                and report.get("revision") == revision
+                and report.get("step") == self.tasks[peer].total_steps - steps[peer] + 1
+                and report.get("allocation") == allocations[peer]
+                and report.get("stage") in ("gen", "train", "sync")
+                and type(report.get("active")) is bool
+                and type(report.get("since")) in (float, int)
+                and 0 < report["since"] <= now
+                and math.isfinite(report["since"])
+            ):
+                progress[peer] = (report["stage"], report["active"], now - report["since"])
+        occupied = {("train", slot) for slot in allocations[name]["train"]} if self.overlap else set()
+        for peer, (stage, active, _) in progress.items():
+            held = {(pool, slot) for pool in held_pools(stage, active) for slot in allocations[peer][pool]}
+            if held & occupied:
+                return {}
+            occupied.update(held)
+        return progress
+
+    def _observe(self, name, packet):
+        slots = packet.get("sample_slots")
+        if not slots:
+            return
+        for stage, seconds in packet.get("service_seconds", {}).items():
+            if stage not in ("gen", "train", "sync") or type(seconds) not in (float, int) or not 0 < seconds < math.inf:
+                continue
+            key = (name, *stage_key(stage, slots))
+            if self.tail:
+                self.samples[key].append(seconds)
+            if self.ewma:
+                previous = stage_cost(self.tasks[name], stage, slots, self.estimates)
+                self.estimates[key] = self.alpha * seconds + (1 - self.alpha) * previous
+
+    def _residuals(self, revision, steps, allocations, progress):
+        residuals = {}
+        for peer, (stage, active, elapsed) in progress.items():
+            if not active:
+                continue
+            try:
+                raw = self._read(peer, "work")
+            except ValueError:
+                raw = None
+            work = None
+            now = time.time()
+            if (
+                isinstance(raw, dict)
+                and raw.get("revision") == revision
+                and raw.get("stage") == stage
+                and raw.get("step") == self.tasks[peer].total_steps - steps[peer] + 1
+                and type(raw.get("done")) is int
+                and type(raw.get("total")) is int
+                and 0 < raw["done"] < raw["total"]
+                and type(raw.get("start")) in (int, float)
+                and type(raw.get("at")) in (int, float)
+                and 0 < raw["start"] <= raw["at"] <= now
+            ):
+                work = raw["done"], raw["total"], now - raw["start"], now - raw["at"]
+            slots = allocations[peer]
+            duration = stage_cost(self.tasks[peer], stage, slots, self.estimates)
+            residuals[peer] = residual_seconds(duration, elapsed, self.samples[(peer, *stage_key(stage, slots))], work)
+        return residuals
 
     def _admit(self, name):
         if name not in self.admitted:
@@ -176,6 +330,14 @@ class ResidentPolicy:
                 rollout_dp=len(target["gen"]),
             )
             self.inflight = (name, target)
+        if self.tail or self.ewma or self.overlap:
+            decision["prediction_options"] = {
+                "prediction_mode": self.prediction_mode,
+                "tail_progress": self.tail,
+                "online_ewma": self.ewma,
+                "ewma_alpha": self.alpha,
+                "overlap_resize": self.overlap,
+            }
         self.storage.set(f"{name}:resident:decision", json.dumps(decision))
         self.handled.add((name, packet["completed_step"]))
         self._audit({"task": name, **decision})
@@ -203,6 +365,8 @@ class ResidentPolicy:
             if packet is None or (name, packet["completed_step"]) in self.handled:
                 continue
             task = self.tasks[name]
+            if self.ewma or self.tail:
+                self._observe(name, packet)
             remaining = task.total_steps - packet["completed_step"]
             if remaining < 0:
                 raise ValueError("Resident progress exceeds the declared workload")
@@ -213,8 +377,8 @@ class ResidentPolicy:
             current = self._read(name, "allocation")
             if not peers:
                 target = {"gen": list(range(task.rollout.limit)), "train": list(range(task.train.limit))}
-                old = task.step_seconds((len(current["gen"]), len(current["train"])))
-                new = task.step_seconds((len(target["gen"]), len(target["train"])))
+                old = step_cost(task, current, self.estimates)
+                new = step_cost(task, target, self.estimates)
                 gain = remaining * (old - new) - task.reconfigure_seconds
                 self._reply(
                     name, packet, target if gain > self.margin else None, reason="expand", predicted_saving=gain
@@ -237,7 +401,10 @@ class ResidentPolicy:
                 for peer in peers:
                     self._admit(peer)
                 continue
-            baseline = forecast(self.tasks, steps, allocations)
+            progress = self._peer_progress(name, packet["revision"], steps, allocations)
+            residuals = self._residuals(packet["revision"], steps, allocations, progress) if self.tail else {}
+            inputs = dict(progress=progress, residuals=residuals, estimates=self.estimates)
+            baseline = forecast(self.tasks, steps, allocations, **inputs)
             candidates = []
             memberships = [
                 [
@@ -258,6 +425,8 @@ class ResidentPolicy:
                     {**allocations, name: target},
                     expand=True,
                     overhead=task.reconfigure_seconds,
+                    resize=(name, current["train"], set(steps) - self.admitted) if self.overlap else None,
+                    **inputs,
                 )
                 deadline_ok = all(
                     self.tasks[job].deadline is None or elapsed + seconds <= self.tasks[job].deadline
@@ -297,6 +466,8 @@ class ResidentPolicy:
                 predicted_saving=gain,
                 baseline_completion=baseline.completion,
                 candidate_completion=changed.completion,
+                **({"peer_progress": progress} if self.tail or self.prediction_mode == "task_progress" else {}),
+                **({"residual_seconds": residuals} if self.tail else {}),
                 deadline_ok=deadline_ok,
                 slo_ok=slo_ok,
             )

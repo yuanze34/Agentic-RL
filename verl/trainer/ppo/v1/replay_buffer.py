@@ -145,6 +145,7 @@ class ReplayBuffer:
         sync_refill_failed_groups: bool = False,
     ):
         self.health_check: Callable[[], None] | None = None
+        self.sample_progress: Callable[[int, int], None] | None = None
         self.trainer_mode = trainer_mode
         self.trainer_config = trainer_config
         self.max_off_policy_threshold = max_off_policy_threshold
@@ -569,6 +570,8 @@ class ReplayBufferAsync(ReplayBuffer):
                 )
                 break
 
+            if self.sample_progress is not None and partition_id != "val":
+                self.sample_progress(min(len(sampleable_keys), batch_size), batch_size)
             last_debug_time = self._wait_for_next_poll(partition_id, last_debug_time)
 
         if partition_id != "val" and self.max_off_policy_strategy == "drop":

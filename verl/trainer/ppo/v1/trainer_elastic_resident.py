@@ -94,6 +94,11 @@ class PPOTrainerElasticResident(PPOTrainerElasticSeparate):
         self.state_transfer = resident.get("state_transfer", "disk")
         self.expand_after = completion_dependencies(resident.get("expand_after"), config.trainer.v1.weave.job_name)
         self.cost_aware = resident.get("cost_aware", False)
+        self.measure_service = resident.get("measure_service", False)
+        self.tail_progress = resident.get("tail_progress", False)
+        self._active_service = None
+        self._service_seconds = {}
+        self._last_work = None
         self.debug_memory = resident.get("debug_memory", False)
         if self.cost_aware and (not self.shared_slots or self.expand_after or resident.resize_schedule):
             raise ValueError("Cost-aware scheduling requires shared slots without fixed resize/expand rules")
@@ -110,6 +115,8 @@ class PPOTrainerElasticResident(PPOTrainerElasticSeparate):
         self._resize_history = []
         self._resident_pool = None
         super().__init__(config)
+        if self.cost_aware and resident.get("report_progress", False):
+            self.weave_client.phase_progress = self._publish_progress
         # The phase protocol owns the full physical lease, not just the currently active DP ranks.
         with open_dict(config.trainer):
             config.trainer.n_gpus_per_node = resident.train_dp
@@ -191,6 +198,12 @@ class PPOTrainerElasticResident(PPOTrainerElasticSeparate):
             self._get_initial_checkpoint_engine_config(), self.actor_rollout_wg, self._active_replicas()
         )
         self.standalone_checkpoint_manager = self.checkpoint_manager
+        if self.tail_progress:
+            import ray
+
+            config = self.weave_client.config
+            worker = self._resident_pool.pool.workers[self.train_slots[0]]
+            ray.get(worker.resident_enable_work_reports.remote(config.host, config.port, config.job_name))
 
     def _publish_allocation(self):
         self.weave_client.storage.set(
@@ -198,9 +211,56 @@ class PPOTrainerElasticResident(PPOTrainerElasticSeparate):
             json.dumps({"gen": self.rollout_slots, "train": self.train_slots}),
         )
 
+    def _publish_progress(self, stage, active):
+        if self.measure_service:
+            now = time.monotonic()
+            if self._active_service is not None:
+                previous, started = self._active_service
+                self._service_seconds[previous] = now - started
+            self._active_service = (stage, now) if active else None
+        if self.tail_progress and stage == "gen" and active:
+            self._gen_started_at = time.time()
+            self._last_work = None
+        self.weave_client.storage.set(
+            f"{self.weave_client.config.job_name}:resident:progress",
+            json.dumps(
+                {
+                    "revision": self.revision,
+                    "step": self.global_steps,
+                    "stage": stage,
+                    "active": active,
+                    "since": time.time(),
+                    "allocation": {"gen": self.rollout_slots, "train": self.train_slots},
+                }
+            ),
+        )
+
     def _set_client_slots(self):
         self.weave_client.config = replace(
             self.weave_client.config, gen_gpu_list=list(self.rollout_slots), train_gpu_list=list(self.train_slots)
+        )
+
+    def _build_replay_buffer(self):
+        buffer = super()._build_replay_buffer()
+        if self.tail_progress:
+            buffer.sample_progress = self._report_sample_progress
+        return buffer
+
+    def _report_sample_progress(self, done, total):
+        if self._last_work == (done, total):
+            return
+        self._last_work = (done, total)
+        self.weave_client.storage.set(
+            f"{self.weave_client.config.job_name}:resident:work",
+            json.dumps({
+                "revision": self.revision,
+                "step": self.global_steps,
+                "stage": "gen",
+                "done": done,
+                "total": total,
+                "start": self._gen_started_at,
+                "at": time.time(),
+            }),
         )
 
     def _acquire_resize_lease(self, command_id, train_slots, rollout_slots):
@@ -386,10 +446,17 @@ class PPOTrainerElasticResident(PPOTrainerElasticSeparate):
             if command is not None:
                 raise ValueError("Cost-aware scheduling conflicts with an external resize command")
             client = self.weave_client
+            boundary = {"revision": self.revision, "completed_step": self.global_steps}
+            if self.measure_service:
+                boundary.update(
+                    service_seconds=self._service_seconds,
+                    sample_slots={"gen": self.rollout_slots, "train": self.train_slots},
+                )
             client.storage.set(
                 f"{client.config.job_name}:resident:boundary",
-                json.dumps({"revision": self.revision, "completed_step": self.global_steps}),
+                json.dumps(boundary),
             )
+            self._service_seconds.clear()
             decision_key = f"{client.config.job_name}:resident:decision"
             deadline = time.monotonic() + self.config.trainer.v1.weave.init_wait_timeout
             while True:

@@ -253,6 +253,14 @@ class RayBackend:
                 )
                 if self.resident_config is not None:
                     command.append("trainer.v1.elastic.resident.cost_aware=True")
+                    tail = self.resident_config.get("tail_progress", False)
+                    observe = tail or self.resident_config.get("online_ewma", False)
+                    if observe or self.resident_config.get("prediction_mode") == "task_progress":
+                        command.append("++trainer.v1.elastic.resident.report_progress=True")
+                    if observe:
+                        command.append("++trainer.v1.elastic.resident.measure_service=True")
+                    if tail:
+                        command.append("++trainer.v1.elastic.resident.tail_progress=True")
                 if name in checkpoints:
                     command.append(f"trainer.resume_from_path={checkpoints[name]}")
                 write_json(directory / f"{name}.command.json", command)
