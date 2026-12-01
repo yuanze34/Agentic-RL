@@ -526,9 +526,7 @@ class vLLMHttpServer:
             kv_transfer_params: vLLM KV-transfer payload for PD requests.
         """
         if getattr(self, "_weave_draining", False):
-            return TokenOutput(
-                token_ids=[], stop_reason="aborted", extra_fields={"global_steps": self.global_steps}
-            )
+            return TokenOutput(token_ids=[], stop_reason="aborted", extra_fields={"global_steps": self.global_steps})
         if self._disaggregation_role == "prefill" and self._pd_decode_peers and kv_transfer_params is None:
             return await self._pd_dispatch(
                 prompt_ids,
@@ -855,6 +853,31 @@ class vLLMHttpServer:
         await self.engine.wake_up(tags=["weights", "kv_cache"])
         self._weave_draining = False
         await self.engine.resume_generation()
+        await self.engine.reset_prefix_cache(reset_connector=True)
+
+    async def load_packed_cpu_weights(self, step: int, packed_image: dict) -> None:
+        """Load deferred CPU-exported weights into an awake WEAVE tenant worker."""
+        self.global_steps = step
+        if self.node_rank != 0:
+            return
+        from multiprocessing.shared_memory import SharedMemory
+
+        size = int(packed_image["size"])
+        metadata = packed_image["metadata"]
+        blob = ray.get(packed_image["buffer_ref"])
+        memory = SharedMemory(create=True, size=size)
+        try:
+            with open(f"/dev/shm/{memory.name}", "r+b", buffering=0) as allocation:
+                os.posix_fallocate(allocation.fileno(), 0, size)
+            memory.buf[:size] = memoryview(blob)[:size]
+            del blob
+            await self.engine.collective_rpc(
+                "load_packed_cpu_weights_shm",
+                kwargs={"name": memory.name, "metadata": metadata},
+            )
+        finally:
+            memory.close()
+            memory.unlink()
         await self.engine.reset_prefix_cache(reset_connector=True)
 
     async def migrate_requests(self, request_ids: list[str]) -> None:

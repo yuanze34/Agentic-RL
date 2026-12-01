@@ -38,6 +38,8 @@ def configure_transport(config, revision: str) -> None:
 class PPOTrainerElasticSeparate(PPOTrainerWeaveSeparate):
     """Reuse phase/resource primitives without changing the WEAVE baseline."""
 
+    _deferred_tenant_weight_sync = False
+
     def __init__(self, config):
         elastic = config.trainer.v1.elastic
         if not elastic.control_dir or not elastic.revision:

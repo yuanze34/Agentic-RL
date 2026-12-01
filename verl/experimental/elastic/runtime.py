@@ -27,6 +27,11 @@ def resident_enabled(overrides: tuple[str, ...]) -> bool:
     return bool(values and values[-1] == "true")
 
 
+def resident_dual_engine(overrides: tuple[str, ...]) -> bool:
+    values = [arg.partition("=")[2] for arg in overrides if arg.startswith("trainer.v1.trainer_mode=")]
+    return bool(values and values[-1] == "elastic_dual_engine_separate")
+
+
 def check_port_available(port: int) -> None:
     with socket.socket() as probe:
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -51,6 +56,7 @@ class GroupRun:
     services: list[subprocess.Popen] = field(default_factory=list)
     pools: list[Any] = field(default_factory=list)
     logs: list[Any] = field(default_factory=list)
+    dual_slot_ids: list[str] = field(default_factory=list)
 
 
 class RayBackend:
@@ -112,6 +118,13 @@ class RayBackend:
         run = GroupRun(revision, directory)
         plan = group.plan["groups"][0]
         resident = any(resident_enabled(tasks[name].overrides) for name in group.allocations)
+        dual = any(resident_dual_engine(tasks[name].overrides) for name in group.allocations)
+        if dual and (
+            not resident
+            or not all(resident_dual_engine(tasks[name].overrides) for name in group.allocations)
+            or self.policy.rollout_width != 1
+        ):
+            raise ValueError("Joint dual Engine mode requires all resident tasks and one GPU per rollout slot")
         if resident:
             if not all(resident_enabled(tasks[name].overrides) for name in group.allocations):
                 raise ValueError("Resident and cold tasks cannot share an elastic group")
@@ -133,6 +146,8 @@ class RayBackend:
                 pool = create_detached_pool(SharedPoolSpec(name, self.policy.rollout_width, tenants))
                 run.pools.append(pool)
                 placements.append({"name": name, "id": pool.id.hex()})
+                if dual:
+                    run.dual_slot_ids.append(pool.id.hex())
             train_name = f"elastic_{revision}_train"
             train_pool = create_detached_pool(SharedPoolSpec(train_name, plan["num_train_gpus"], tenants))
             run.pools.append(train_pool)
@@ -221,11 +236,18 @@ class RayBackend:
                     train_placements=[training],
                     port=port,
                     ray_address=self.ray_address,
-                    migration=False,
+                    migration=dual,
                     run_id=revision,
                 )
+                trainer_mode = (
+                    "elastic_dual_engine_separate"
+                    if dual
+                    else "elastic_resident_separate"
+                    if resident
+                    else "elastic_separate"
+                )
                 command = [
-                    f"trainer.v1.trainer_mode={'elastic_resident_separate' if resident else 'elastic_separate'}"
+                    f"trainer.v1.trainer_mode={trainer_mode}"
                     if arg == "trainer.v1.trainer_mode=weave_separate"
                     else arg
                     for arg in command
@@ -340,10 +362,16 @@ class RayBackend:
             for process in [*run.jobs.values(), *reversed(run.services)]:
                 _stop(process)
         finally:
-            for pool in run.pools:
-                remove_placement_group(pool)
-            for stream in run.logs:
-                stream.close()
+            try:
+                from verl.experimental.elastic.dual_engine import close_shared_slot
+
+                for placement_id in run.dual_slot_ids:
+                    close_shared_slot(placement_id)
+            finally:
+                for pool in run.pools:
+                    remove_placement_group(pool)
+                for stream in run.logs:
+                    stream.close()
 
 
 class Controller:

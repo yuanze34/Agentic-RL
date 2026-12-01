@@ -8,21 +8,27 @@ from __future__ import annotations
 
 import logging
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 
+import ray
 from omegaconf import open_dict
 
+from verl.experimental.elastic.dual_engine_manager import DualEngineActorWorker
 from verl.experimental.weave.client import WeaveClientConfig, WeaveSchedulerClient
 from verl.experimental.weave.migration import MigrationConfig
 from verl.experimental.weave.placement import WeaveResourcePoolManager
 from verl.experimental.weave.protocol import Phase
 from verl.experimental.weave.rollout import WeaveLLMServerClient, WeaveLoadBalancer
 from verl.experimental.weave.runtime import MigrationController
-from verl.trainer.ppo.v1.trainer_base import register_trainer
+from verl.trainer.ppo.utils import Role
+from verl.trainer.ppo.v1.trainer_base import PPOTrainer, register_trainer
 from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode, PPOTrainerSeparateAsync
 from verl.trainer.ppo.v1.trainer_sync import PPOTrainerSync
+from verl.utils.config import omega_conf_to_dataclass
 from verl.workers.rollout.llm_server import LLMServerManager
 
 logger = logging.getLogger(__name__)
+_ORIGINAL_PPO_SETUP = PPOTrainer._setup
 
 
 class _WeaveTrainerMixin:
@@ -33,12 +39,32 @@ class _WeaveTrainerMixin:
         self.weave_client = WeaveSchedulerClient(WeaveClientConfig.from_dict(weave_config))
         self._weave_generation_active = False
         self._weave_active_gen_workers: list[int] = []
-        self.weave_client.register_and_wait_for_init()
+        self._weave_init_admitted = False
+        # Register job creation immediately so dynamic init barriers see this job,
+        # while allowing CPU-only config/tokenizer/dataset preparation before
+        # acquiring the exclusive GPU initialization lease.
+        if hasattr(self.weave_client, "register"):
+            self.weave_client.register()
+        else:
+            self.weave_client.register_and_wait_for_init()
+            self._weave_init_admitted = True
         try:
             super().__init__(config)
         except BaseException:
             self.weave_client.crash()
             raise
+
+    def _weave_wait_for_init(self) -> None:
+        if getattr(self, "_weave_init_admitted", False):
+            return
+        wait_fn = getattr(getattr(self, "weave_client", None), "wait_for_init", None)
+        if wait_fn is not None:
+            wait_fn()
+        self._weave_init_admitted = True
+
+    def _init_resource_pool_mgr(self):
+        self._weave_wait_for_init()
+        return super()._init_resource_pool_mgr()
 
     def on_init_end(self):
         try:
@@ -135,6 +161,8 @@ class PPOTrainerWeaveSync(_WeaveTrainerMixin, PPOTrainerSync):
 class PPOTrainerWeaveSeparate(_WeaveTrainerMixin, PPOTrainerSeparateAsync):
     """Disaggregated WEAVE adapter for distinct rollout and training pools."""
 
+    _deferred_tenant_weight_sync = True
+
     def __init__(self, config):
         weave_mode = config.trainer.v1.separate_async
         sampler = config.trainer.v1.sampler
@@ -191,8 +219,25 @@ class PPOTrainerWeaveSeparate(_WeaveTrainerMixin, PPOTrainerSeparateAsync):
             raise ValueError("WEAVE multi-tenant train GPUs require actor.fsdp_config.optimizer_offload=True")
         super().__init__(config)
 
+    def _use_deferred_tenant_weight_sync(self) -> bool:
+        if not getattr(self, "_deferred_tenant_weight_sync", False) or not hasattr(self, "config"):
+            return False
+        lora_rank = self.config.actor_rollout_ref.model.get("lora", {}).get("rank", 0)
+        if lora_rank <= 0:
+            lora_rank = self.config.actor_rollout_ref.model.get("lora_rank", 0)
+        return (
+            self.config.trainer.nnodes == 1
+            and self.config.actor_rollout_ref.rollout.nnodes == 1
+            and self.config.actor_rollout_ref.actor.strategy == "fsdp"
+            and lora_rank <= 0
+        )
+
     def _init_resource_pool_mgr(self):
         super()._init_resource_pool_mgr()
+        if self._use_deferred_tenant_weight_sync():
+            for role in (Role.ActorRolloutRef, Role.ActorRollout):
+                if role in self.role_worker_mapping:
+                    self.role_worker_mapping[role] = ray.remote(DualEngineActorWorker)
         original = self.resource_pool_manager
         unsupported_pools = set(original.resource_pool_spec) - {"global_pool"}
         if unsupported_pools:
@@ -216,6 +261,10 @@ class PPOTrainerWeaveSeparate(_WeaveTrainerMixin, PPOTrainerSeparateAsync):
                 else None
             ),
         )
+        executor = getattr(self, "_weave_llm_init_executor", None)
+        if executor is not None and getattr(self, "_weave_llm_init_future", None) is None:
+            rollout_name_suffix = str(self.config.actor_rollout_ref.rollout.get("name_suffix", "")).removeprefix("_")
+            self._weave_llm_init_future = executor.submit(self._build_llm_server_manager_now, None, rollout_name_suffix)
 
     def _create_standalone_server_manager(self, start_rank: int) -> LLMServerManager:
         weave = self.config.trainer.v1.weave
@@ -231,6 +280,80 @@ class PPOTrainerWeaveSeparate(_WeaveTrainerMixin, PPOTrainerSeparateAsync):
             load_balancer_cls=WeaveLoadBalancer,
             shared_replica_placements=list(weave.gen_replica_placements),
         )
+
+    def _build_llm_server_manager_now(self, resource_pool, name_suffix):
+        return self._create_standalone_server_manager(start_rank=0)
+
+    def _create_llm_server_manager(self, resource_pool, name_suffix):
+        future: Future | None = getattr(self, "_weave_llm_init_future", None)
+        if future is not None:
+            self._weave_llm_init_future = None
+            return future.result()
+        builder = getattr(self, "_build_llm_server_manager_now", None)
+        if builder is not None:
+            return builder(resource_pool, name_suffix)
+        return self._create_standalone_server_manager(start_rank=0)
+
+    def _get_initial_checkpoint_engine_config(self):
+        return omega_conf_to_dataclass(self.config.actor_rollout_ref.rollout.checkpoint_engine)
+
+    def _run_parallel_disagg_setup(self):
+        if not hasattr(self, "config") or PPOTrainer._setup is not _ORIGINAL_PPO_SETUP:
+            PPOTrainer._setup(self)
+            return
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="weave-rollout-init")
+        self._weave_llm_init_executor = executor
+        self._weave_llm_init_future = None
+        try:
+            PPOTrainer._setup(self)
+        finally:
+            pending: Future | None = getattr(self, "_weave_llm_init_future", None)
+            self._weave_llm_init_future = None
+            self._weave_llm_init_executor = None
+            executor.shutdown(wait=True)
+            if pending is not None and not pending.cancelled():
+                pending.exception()
+
+    def _setup(self):
+        # SeparateAsync also creates hybrid rollout engines on training GPUs.
+        # Weave's distinct pools must contain only their declared roles.
+        PPOTrainerWeaveSeparate._run_parallel_disagg_setup(self)
+        self.standalone_server_manager = self.llm_server_manager
+        self.standalone_checkpoint_manager = self.checkpoint_manager
+        self.current_mode = HybridEngineMode.TRAINER
+
+    def on_init_end(self):
+        try:
+            actor_wg = getattr(self, "actor_rollout_wg", None)
+            if self._use_deferred_tenant_weight_sync() and hasattr(actor_wg, "export_packed_rollout_cpu_weights"):
+                server_mgr = getattr(self, "standalone_server_manager", None)
+                replicas = server_mgr.get_replicas() if server_mgr is not None else []
+                if self.global_steps == 0 and self.config.trainer.get("resume_mode", "disable") == "disable":
+                    # Standalone vLLM servers already loaded the initial HF checkpoint at startup;
+                    # record step 0 on every server without building an unused NCCL communicator.
+                    ray.get([server.set_global_steps.remote(0) for replica in replicas for server in replica.servers])
+                    self._weave_deferred_weights = None
+                    self._weave_replica_weight_steps = {idx: 0 for idx in range(len(replicas))}
+                else:
+                    images = ray.get(actor_wg.export_packed_rollout_cpu_weights())
+                    nonempty = [image for image in images if image is not None]
+                    if len(nonempty) != 1 or not nonempty[0]:
+                        raise RuntimeError("WEAVE FSDP CPU export must return exactly one complete image")
+                    self._weave_deferred_weights = (self.global_steps, nonempty[0])
+                    self._weave_replica_weight_steps = {}
+            else:
+                self.checkpoint_manager.update_weights(self.global_steps)
+                server_mgr = getattr(self, "standalone_server_manager", None)
+                if server_mgr is not None:
+                    self._weave_replica_weight_steps = {
+                        idx: self.global_steps for idx in range(len(server_mgr.get_replicas()))
+                    }
+                self._weave_deferred_weights = None
+            self._weave_suspend_after_init()
+            self.weave_client.finish_init()
+        except BaseException:
+            self.weave_client.crash()
+            raise
 
     def _standalone_replicas_for_workers(self, worker_ids: list[int]):
         replicas = self.standalone_server_manager.get_replicas()
@@ -260,14 +383,28 @@ class PPOTrainerWeaveSeparate(_WeaveTrainerMixin, PPOTrainerSeparateAsync):
     def _weave_suspend_after_init(self):
         standalone_replicas = self.standalone_server_manager.get_replicas()
         logger.info("WEAVE suspending %d rollout replicas after init", len(standalone_replicas))
-        self.remove_replicas_from_balancer()
         self._remove_standalone_replicas(standalone_replicas)
-        self.checkpoint_manager.sleep_replicas()
         self.standalone_checkpoint_manager.suspend_tenant_replicas()
         self.current_mode = HybridEngineMode.TRAINER
         logger.info("WEAVE rollout replicas suspended after init")
 
     def _update_standalone_weights(self):
+        actor_wg = getattr(self, "actor_rollout_wg", None)
+        if self._use_deferred_tenant_weight_sync() and hasattr(actor_wg, "export_packed_rollout_cpu_weights"):
+            started = time.monotonic()
+            images = ray.get(actor_wg.export_packed_rollout_cpu_weights())
+            nonempty = [image for image in images if image is not None]
+            if len(nonempty) != 1 or not nonempty[0]:
+                raise RuntimeError("WEAVE FSDP CPU export must return exactly one complete image")
+            self._weave_deferred_weights = (self.global_steps, nonempty[0])
+            elapsed = time.monotonic() - started
+            logger.info(
+                "WEAVE transition action=update step=%d wait_seconds=%.9f elapsed_seconds=%.9f",
+                self.global_steps,
+                0.0,
+                elapsed,
+            )
+            return {"weave/export_cpu_seconds": elapsed}
         waiting = time.monotonic()
         self.weave_client.wait_for_weight_update()
         started = time.monotonic()
@@ -292,6 +429,23 @@ class PPOTrainerWeaveSeparate(_WeaveTrainerMixin, PPOTrainerSeparateAsync):
         logger.info("WEAVE resuming rollout workers %s", worker_ids)
         started = time.monotonic()
         self.standalone_checkpoint_manager.resume_tenant_replicas(replicas)
+        deferred = getattr(self, "_weave_deferred_weights", None)
+        if deferred is not None:
+            target_step, packed_image = deferred
+            loaded_steps = getattr(self, "_weave_replica_weight_steps", {})
+            stale_workers = [wid for wid in worker_ids if loaded_steps.get(wid) != target_step]
+            if stale_workers:
+                stale_replicas = self._standalone_replicas_for_workers(stale_workers)
+                ray.get(
+                    [
+                        server.load_packed_cpu_weights.remote(target_step, packed_image)
+                        for replica in stale_replicas
+                        for server in replica.servers
+                    ]
+                )
+                for wid in stale_workers:
+                    loaded_steps[wid] = target_step
+                self._weave_replica_weight_steps = loaded_steps
         logger.info(
             "WEAVE transition action=resume step=%d workers=%s elapsed_seconds=%.9f",
             self.global_steps,

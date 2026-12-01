@@ -17,7 +17,9 @@ from .trainer_base import PPOTrainer, get_trainer_cls, register_trainer
 from .trainer_colocate_async import PPOTrainerColocateAsync
 from .trainer_dual_engine import PPOTrainerDualEngine
 from .trainer_elastic import PPOTrainerElasticSeparate
+from .trainer_elastic_dual_engine import PPOTrainerElasticDualEngine
 from .trainer_elastic_resident import PPOTrainerElasticResident
+from .trainer_independent import PPOTrainerIndependentSeparate
 from .trainer_separate_async import PPOTrainerSeparateAsync
 from .trainer_sync import PPOTrainerSync
 from .trainer_weave import PPOTrainerWeaveSeparate, PPOTrainerWeaveSync
@@ -34,6 +36,8 @@ __all__ = [
     "PPOTrainerWeaveSeparate",
     "PPOTrainerElasticSeparate",
     "PPOTrainerElasticResident",
+    "PPOTrainerElasticDualEngine",
+    "PPOTrainerIndependentSeparate",
     "AgentLoopWorkerTQ",
     "AgentLoopManagerTQ",
 ]

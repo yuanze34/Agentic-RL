@@ -1,8 +1,9 @@
 """WEAVE-compatible local FCFS scheduler.
 
-Scheduling decisions are intentionally equivalent to the reference
-``Weave/worker_scheduler/scheduler.py``.  Framework integration belongs in the
-client/trainer adapter, not in this control plane.
+GEN/TRAIN decisions follow ``Weave/worker_scheduler/scheduler.py``. The verl
+adapter adds exclusive UPDATE leases; pending publication drains overlapping
+rollout slots before admitting more generation, so it cannot starve while
+holding TRAIN. Online initialization also permits existing UPDATEs to drain.
 """
 
 from __future__ import annotations
@@ -56,7 +57,7 @@ def get_init_job_status(job_name: str, shared_storage: SharedStorage) -> JobStat
 
 
 class FCFSPolicy:
-    """The reference WEAVE FCFS policy, including its init head-of-line barrier."""
+    """Reference phase FCFS with init priority and the verl UPDATE drain extension."""
 
     def __init__(self, shared_storage: SharedStorage, min_concurrency_ratio: float = 0.5):
         if not 0 < min_concurrency_ratio <= 1:
@@ -89,22 +90,37 @@ class FCFSPolicy:
         if num_uninited_jobs != 0:
             return None
 
+        updates = [event for event in event_queue if event.phase == Phase.UPDATE]
+        for candidate in updates:
+            status = resource_manager.job_mapping[candidate.job_name]
+            if len(resource_manager.get_free_gpus(candidate.job_name, "gen")) < len(status.gen_gpu_list):
+                continue
+            event_queue.remove(candidate)
+            while resource_manager.allocate_worker(candidate.job_name, "gen") is not None:
+                pass
+            return [Event(candidate.job_name, EventType.STATUS, phase=Phase.UPDATE, value="running")]
+
+        # UPDATE extends the upstream protocol and retains the TRAIN lease.
+        # Do not refill its rollout slots while publication waits for them.
+        draining = {
+            resource_manager.global_device(event.job_name, "gen", slot)
+            for event in updates
+            for slot in resource_manager.job_mapping[event.job_name].gen_gpu_list
+        }
         for index, candidate in enumerate(event_queue):
             assert candidate.event_type == EventType.READY
             assert candidate.level == EventLevel.PHASE
             status = resource_manager.job_mapping[candidate.job_name]
 
             if candidate.phase == Phase.UPDATE:
-                # The sender still owns its training allocation. Weight transfer
-                # must not wake rollout tenants currently owned by another job.
-                if len(resource_manager.get_free_gpus(candidate.job_name, "gen")) < len(status.gen_gpu_list):
-                    continue
-                event_queue.pop(index)
-                while resource_manager.allocate_worker(candidate.job_name, "gen") is not None:
-                    pass
-                return [Event(candidate.job_name, EventType.STATUS, phase=Phase.UPDATE, value="running")]
+                continue
 
             if candidate.phase == Phase.GENERATE:
+                if any(
+                    resource_manager.global_device(candidate.job_name, "gen", slot) in draining
+                    for slot in status.gen_gpu_list
+                ):
+                    continue
                 free_gpus = resource_manager.get_free_gpus(candidate.job_name, "gen")
                 if len(free_gpus) < self.min_concurrency_ratio * len(status.gen_gpu_list):
                     continue
@@ -214,6 +230,7 @@ class SchedulerConfig:
     is_colo: bool = False
     ready_token: str = "1"
     placements: dict[str, dict[str, list[int]]] | None = None
+    dynamic_jobs: bool = False
 
 
 class Scheduler:
@@ -232,9 +249,13 @@ class Scheduler:
         self.lock = threading.Lock()
         self.select_policy = FCFSPolicy(shared_storage, config.min_concurrency_ratio)
         self.num_uninited_jobs = config.num_jobs
+        self.dynamic_jobs = config.dynamic_jobs
+        if self.dynamic_jobs and config.num_jobs != 0:
+            raise ValueError("Dynamic initialization starts with zero submitted jobs")
+        self._created_jobs: set[str] = set()
         self._resolved_init_jobs: set[str] = set()
         self.ready_token = config.ready_token
-        self.shared_storage.set("weave:init_barrier", "pending")
+        self.shared_storage.set("weave:init_barrier", "open" if self.dynamic_jobs else "pending")
 
     def _drop_ready_events(self, job_name: str) -> None:
         self.ready_queue = [event for event in self.ready_queue if event.job_name != job_name]
@@ -274,6 +295,12 @@ class Scheduler:
 
         if event.event_type == EventType.CREATED:
             assert event.level == EventLevel.JOB
+            if self.dynamic_jobs:
+                if event.job_name in self._created_jobs:
+                    raise ValueError(f"Duplicate online creation for {event.job_name}")
+                self._created_jobs.add(event.job_name)
+                self.num_uninited_jobs += 1
+                self.shared_storage.set("weave:init_barrier", "pending")
             ready = deepcopy(event)
             ready.event_type = EventType.READY
             self.ready_queue.append(ready)
@@ -325,6 +352,19 @@ class Scheduler:
     def schedule_once(self) -> list[Event] | None:
         with self.lock:
             events = self.select_policy(self.ready_queue, self.resource_manager, self.num_uninited_jobs)
+            if (
+                events is None
+                and self.dynamic_jobs
+                and any(event.level == EventLevel.JOB for event in self.ready_queue)
+                and self.resource_manager.num_available_devices != self.resource_manager.cluster_size
+            ):
+                # An already-running TRAIN must publish and release its lease
+                # before an online INIT can acquire the whole pool.
+                updates = [event for event in self.ready_queue if event.phase == Phase.UPDATE]
+                original = list(updates)
+                events = FCFSPolicy(self.shared_storage)(updates, self.resource_manager, 0)
+                consumed = [event for event in original if event not in updates]
+                self.ready_queue[:] = [event for event in self.ready_queue if event not in consumed]
             if events is not None:
                 generate_workers = [
                     event.worker_id
@@ -404,6 +444,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--colo", action="store_true", default=os.environ.get("COLO", "0") == "1")
     parser.add_argument("--ready-token", default="1")
     parser.add_argument("--arrival-schedule", type=Path, help="Opt-in preinitialized benchmark logical arrivals")
+    parser.add_argument("--dynamic-jobs", action="store_true", help="Count initialization only after online creation")
     return parser.parse_args()
 
 
@@ -443,6 +484,7 @@ def main() -> None:
             is_colo=args.colo,
             ready_token=args.ready_token,
             placements=json.loads(Path(args.placements).read_text()) if args.placements else None,
+            dynamic_jobs=args.dynamic_jobs,
         ),
     )
     if args.arrival_schedule is not None:

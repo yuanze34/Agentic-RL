@@ -17,6 +17,7 @@ import torch
 from torch.distributed.checkpoint.state_dict import StateDictOptions, get_state_dict
 
 from verl.experimental.elastic.checkpoint import _schema
+from verl.experimental.elastic.dual_engine_manager import DualEngineWeightExportMixin
 from verl.experimental.elastic.engine_workers import ElasticDetachActorWorker
 from verl.single_controller.base.decorator import Dispatch, register
 from verl.single_controller.base.worker import Worker
@@ -54,7 +55,7 @@ def release_retired_module_tensors(module):
         child._buffers.clear()
 
 
-class ResidentDetachActorWorker(ElasticDetachActorWorker):
+class ResidentDetachActorWorker(DualEngineWeightExportMixin, ElasticDetachActorWorker):
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def resident_enable_work_reports(self, host, port, job_name):
         import redis

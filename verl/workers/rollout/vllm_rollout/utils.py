@@ -229,6 +229,38 @@ class vLLMColocateWorkerExtension:
             # patch weight loader to support MoE model
             patch_vllm_moe_model_weight_loader(model)
 
+    def load_packed_cpu_weights_shm(self, name: str, metadata: list) -> dict[str, int]:
+        """Load packed CPU weights from /dev/shm directly into an awake tenant's GPU model."""
+        from multiprocessing.shared_memory import SharedMemory
+
+        memory = SharedMemory(name=name)
+        weights = {}
+        try:
+            for key, dtype, shape, offset, count in metadata:
+                weights[key] = torch.frombuffer(
+                    memory.buf, dtype=getattr(torch, dtype), count=count, offset=offset
+                ).reshape(shape)
+            model = self.model_runner.model
+            params = dict(model.named_parameters())
+            original = {pname: param.data for pname, param in params.items()}
+            try:
+                loaded = model.load_weights(weights.items())
+                missing = set(params) - loaded
+                if missing:
+                    raise ValueError(f"Incomplete packed weight image; missing parameters: {sorted(missing)}")
+                with torch.no_grad():
+                    for pname, param in params.items():
+                        if param.data.data_ptr() != original[pname].data_ptr():
+                            original[pname].copy_(param.detach())
+            finally:
+                for pname, param in params.items():
+                    param.data = original[pname]
+            torch.cuda.synchronize()
+            return {"parameters": len(params)}
+        finally:
+            weights.clear()
+            memory.close()
+
     def update_weights_from_ipc(self, peft_config: dict = None, base_sync_done=False, use_shm: bool = False):
         """Update the weights of the rollout model."""
         from verl.workers.rollout.vllm_rollout.bucketed_weight_transfer import BucketedWeightReceiver
