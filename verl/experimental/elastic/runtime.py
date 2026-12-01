@@ -18,13 +18,16 @@ from .storage import read_json, write_json
 logger = logging.getLogger(__name__)
 
 
-def resident_enabled(overrides: tuple[str, ...]) -> bool:
-    values = [
-        arg.partition("=")[2].lower() for arg in overrides if arg.startswith("trainer.v1.elastic.resident.enabled=")
-    ]
+def _resident_flag(overrides: tuple[str, ...], flag: str) -> bool:
+    prefix = f"trainer.v1.elastic.resident.{flag}="
+    values = [arg.removeprefix(prefix).lower() for arg in overrides if arg.startswith(prefix)]
     if values and values[-1] not in ("true", "false"):
-        raise ValueError("Resident enabled must be a boolean Hydra override")
+        raise ValueError(f"Resident {flag} must be a boolean Hydra override")
     return bool(values and values[-1] == "true")
+
+
+def resident_enabled(overrides: tuple[str, ...]) -> bool:
+    return _resident_flag(overrides, "enabled")
 
 
 def resident_dual_engine(overrides: tuple[str, ...]) -> bool:
@@ -72,6 +75,7 @@ class RayBackend:
         base_port: int = 20969,
         timeout: float = 1800,
         resident_config: dict | None = None,
+        min_concurrency_ratio: float = 1.0,
     ):
         self.output = output
         self.ray_address = ray_address
@@ -80,6 +84,9 @@ class RayBackend:
         self.base_port = base_port
         self.timeout = timeout
         self.resident_config = resident_config
+        if not 0 < min_concurrency_ratio <= 1:
+            raise ValueError("min_concurrency_ratio must be in (0, 1]")
+        self.min_concurrency_ratio = min_concurrency_ratio
         self.groups: dict[str, GroupRun] = {}
 
     def _spawn(self, run: GroupRun, command: list[str], log_path: Path) -> subprocess.Popen:
@@ -128,6 +135,10 @@ class RayBackend:
         if resident:
             if not all(resident_enabled(tasks[name].overrides) for name in group.allocations):
                 raise ValueError("Resident and cold tasks cannot share an elastic group")
+            if self.min_concurrency_ratio < 1 and not all(
+                _resident_flag(tasks[name].overrides, "shared_slots") for name in group.allocations
+            ):
+                raise ValueError("Partial resident rollout admission requires shared_slots=True for every task")
             if any(
                 component.request != component.limit
                 for name in group.allocations
@@ -215,6 +226,8 @@ class RayBackend:
                         str(plan["num_gen_gpus"]),
                         "--train-gpus",
                         str(plan["num_train_gpus"]),
+                        "--ratio",
+                        str(self.min_concurrency_ratio),
                         *policy_arguments,
                     ],
                     directory / "scheduler.log",

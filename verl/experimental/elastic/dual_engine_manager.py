@@ -10,8 +10,8 @@ import torch
 
 from verl.experimental.elastic.dual_engine import NAMESPACE, SharedDualEngineSlot, layout_signature, slot_name
 from verl.experimental.elastic.dual_engine_vllm import pack_cpu_weights
+from verl.experimental.elastic.rollout_migration import MigrationLoadBalancer
 from verl.experimental.separation.engine_workers import DetachActorWorker
-from verl.experimental.weave.rollout import WeaveLoadBalancer
 from verl.single_controller.base.decorator import Dispatch, register
 from verl.workers.rollout.llm_server import LLMServerClient
 
@@ -101,7 +101,7 @@ class SharedReplica:
 
 
 class DualEngineManager:
-    def __init__(self, config):
+    def __init__(self, config, *, drain_timeout: float = 120):
         self.config = config
         self.task = config.trainer.v1.weave.job_name
         self.signature = layout_signature(config)
@@ -127,14 +127,12 @@ class DualEngineManager:
         ray.get([slot.initialize.remote(config, placement["id"]) for slot, placement in slots])
         for index, (slot, placement) in enumerate(slots):
             endpoint = (
-                ray.remote(TaskEndpoint)
-                .options(num_cpus=0, max_concurrency=128)
-                .remote(slot, self.task, config.trainer.v1.weave.migration.drain_timeout)
+                ray.remote(TaskEndpoint).options(num_cpus=0, max_concurrency=128).remote(slot, self.task, drain_timeout)
             )
             self.rollout_replicas.append(SharedReplica(index, f"dual://{self.task}/{placement['id']}", endpoint, slot))
         self.server_addresses = [replica.server_address for replica in self.rollout_replicas]
         self.server_handles = [replica.server_handle for replica in self.rollout_replicas]
-        self.global_load_balancer = ray.remote(WeaveLoadBalancer).options(num_cpus=0).remote(servers={})
+        self.global_load_balancer = ray.remote(MigrationLoadBalancer).options(num_cpus=0).remote(servers={})
 
     def get_replicas(self):
         return self.rollout_replicas

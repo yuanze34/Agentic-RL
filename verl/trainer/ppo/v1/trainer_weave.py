@@ -202,7 +202,7 @@ class PPOTrainerWeaveSeparate(_WeaveTrainerMixin, PPOTrainerSeparateAsync):
         if rollout.disaggregation.enabled:
             raise ValueError("WEAVE request migration does not support prefill/decode disaggregation")
         self._weave_migration: MigrationController | None = None
-        self._weave_migration_config = MigrationConfig(**dict(weave.migration))
+        self._weave_migration_config = self._migration_config(config)
         with open_dict(config.actor_rollout_ref.rollout):
             config.actor_rollout_ref.rollout.name_suffix = f"_{weave.job_name}"
         with open_dict(config.actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs):
@@ -218,6 +218,10 @@ class PPOTrainerWeaveSeparate(_WeaveTrainerMixin, PPOTrainerSeparateAsync):
         if not config.actor_rollout_ref.actor.fsdp_config.optimizer_offload:
             raise ValueError("WEAVE multi-tenant train GPUs require actor.fsdp_config.optimizer_offload=True")
         super().__init__(config)
+
+    @staticmethod
+    def _migration_config(config) -> MigrationConfig:
+        return MigrationConfig(**dict(config.trainer.v1.weave.migration))
 
     def _use_deferred_tenant_weight_sync(self) -> bool:
         if not getattr(self, "_deferred_tenant_weight_sync", False) or not hasattr(self, "config"):

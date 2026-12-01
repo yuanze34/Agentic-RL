@@ -61,8 +61,6 @@ def completion_dependencies(value, job_name):
 class PPOTrainerElasticResident(PPOTrainerElasticSeparate):
     """Retain the driver and vLLM engines; replace only the active training group."""
 
-    _supports_request_migration = False
-
     def __init__(self, config):
         resident = config.trainer.v1.elastic.resident
         self.train_capacity = config.trainer.n_gpus_per_node
@@ -83,8 +81,6 @@ class PPOTrainerElasticResident(PPOTrainerElasticSeparate):
             raise ValueError("Resident resizing does not yet support distillation workers")
         if config.actor_rollout_ref.actor.strategy != "fsdp":
             raise ValueError("Resident resizing currently requires FSDP1")
-        if config.trainer.v1.weave.migration.enabled and not self._supports_request_migration:
-            raise ValueError("Resident resizing requires request migration disabled")
         validate_resize(resident.train_dp, resident.rollout_dp, self.train_capacity, self.rollout_capacity)
         if resident.get("state_transfer", "disk") not in ("disk", "memory"):
             raise ValueError("Resident state_transfer must be disk or memory")
@@ -148,7 +144,7 @@ class PPOTrainerElasticResident(PPOTrainerElasticSeparate):
         original = self.config
         self.config = config
         try:
-            return PPOTrainerWeaveSeparate._create_standalone_server_manager(self, start_rank=0)
+            return PPOTrainerElasticSeparate._create_standalone_server_manager(self, start_rank=0)
         finally:
             self.config = original
 
@@ -192,7 +188,7 @@ class PPOTrainerElasticResident(PPOTrainerElasticSeparate):
 
     def _selected_workers(self, worker_ids):
         selected = [slot for slot in self.rollout_slots if slot in worker_ids]
-        if len(selected) != self.active_rollout_dp:
+        if not selected or (len(selected) != self.active_rollout_dp and not getattr(self, "shared_slots", False)):
             raise RuntimeError("The resident physical lease is smaller than the active rollout DP")
         return selected
 
@@ -236,17 +232,10 @@ class PPOTrainerElasticResident(PPOTrainerElasticSeparate):
     def _weave_activate_generate(self, worker_ids):
         selected = self._selected_workers(worker_ids)
         super()._weave_activate_generate(selected)
+        self._weave_active_gen_workers = selected
         logger.info(
             "RESIDENT generation step=%d rollout_dp=%d workers=%s", self.global_steps, self.active_rollout_dp, selected
         )
-
-    def _weave_deactivate_generate(self, worker_ids):
-        super()._weave_deactivate_generate(self._selected_workers(worker_ids))
-
-    def _weave_start_migration(self):
-        # All slots belong to this one lease; no intra-step migration to inactive replicas.
-        if self._weave_migration_config.enabled:
-            raise ValueError("Resident DP resizing requires request migration disabled")
 
     def _get_n_gpus_for_throughput(self):
         return self.train_capacity + self.rollout_capacity
@@ -428,7 +417,7 @@ class PPOTrainerElasticResident(PPOTrainerElasticSeparate):
             self._resident_pool.release()
         except BaseException:
             logger.exception("Resident training or in-place resizing failed")
-            self.weave_client.crash()
+            self._stop_failed_rollout()
             self._state("failed", step=max(0, self.global_steps - 1))
             raise
         self.weave_client.complete()

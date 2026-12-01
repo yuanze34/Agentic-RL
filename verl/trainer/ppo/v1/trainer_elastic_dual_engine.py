@@ -8,6 +8,7 @@ import ray
 from omegaconf import open_dict
 
 from verl.experimental.elastic.dual_engine_manager import DualEngineCheckpointManager, DualEngineManager
+from verl.experimental.elastic.rollout_migration import MigrationController, probe_peer_generation_readiness
 from verl.experimental.elastic.storage import read_json, write_json
 from verl.trainer.ppo.v1.trainer_base import register_trainer
 from verl.trainer.ppo.v1.trainer_elastic_resident import PPOTrainerElasticResident
@@ -19,8 +20,6 @@ logger = logging.getLogger(__name__)
 
 @register_trainer("elastic_dual_engine_separate")
 class PPOTrainerElasticDualEngine(PPOTrainerElasticResident):
-    _supports_request_migration = True
-
     def __init__(self, config):
         self._joint_migrations = []
         self._initial_dual_pids = None
@@ -30,7 +29,7 @@ class PPOTrainerElasticDualEngine(PPOTrainerElasticResident):
         config = deepcopy(self.config)
         with open_dict(config.actor_rollout_ref.rollout):
             config.actor_rollout_ref.rollout.n_gpus_per_node = self.rollout_capacity
-        return DualEngineManager(config)
+        return DualEngineManager(config, drain_timeout=self._weave_migration_config.drain_timeout)
 
     def _setup(self):
         PPOTrainerWeaveSeparate._run_parallel_disagg_setup(self)
@@ -89,8 +88,6 @@ class PPOTrainerElasticDualEngine(PPOTrainerElasticResident):
         self.standalone_server_manager.release(selected)
 
     def _dual_tail_readiness(self, active_workers: list[int]) -> dict:
-        from verl.experimental.weave.runtime import probe_peer_generation_readiness
-
         info = probe_peer_generation_readiness(
             self.weave_client.storage,
             self.weave_client.config.job_name,
@@ -116,8 +113,6 @@ class PPOTrainerElasticDualEngine(PPOTrainerElasticResident):
 
     def _weave_start_migration(self):
         if self._weave_migration_config.policy == "cost_aware":
-            from verl.experimental.weave.runtime import MigrationController
-
             self._weave_migration = MigrationController(
                 self.weave_client,
                 self.standalone_server_manager,
@@ -128,11 +123,11 @@ class PPOTrainerElasticDualEngine(PPOTrainerElasticResident):
             )
             self._weave_migration.start()
             return
-        PPOTrainerWeaveSeparate._weave_start_migration(self)
+        super()._weave_start_migration()
 
-    def _weave_finish_migration(self):
+    def _weave_finish_migration(self, *, abort: bool = False):
         controller = self._weave_migration
-        PPOTrainerWeaveSeparate._weave_finish_migration(self)
+        super()._weave_finish_migration(abort=abort)
         if controller is not None:
             self._joint_migrations.extend({"step": self.global_steps, **entry} for entry in controller.history)
 

@@ -293,6 +293,8 @@ trainer:
     elastic:
       control_dir: null
       revision: null
+      # Optional mapping of rollout migration settings; null keeps legacy behavior.
+      migration: null
       resident:
         enabled: false
         train_dp: 1

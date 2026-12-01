@@ -39,7 +39,7 @@ class PPOTrainerDualEngine(PPOTrainerWeaveSeparate):
                 self.role_worker_mapping[role] = ray.remote(DualEngineActorWorker)
 
     def _build_llm_server_manager_now(self, resource_pool, name_suffix):
-        return DualEngineManager(self.config)
+        return DualEngineManager(self.config, drain_timeout=self._weave_migration_config.drain_timeout)
 
     def _setup(self):
         # Avoid SeparateAsync._setup, which would create per-task hybrid and

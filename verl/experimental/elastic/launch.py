@@ -126,6 +126,7 @@ def run(manifest: dict, output: Path, ray_address: str, *, serve=False, max_seco
             base_port=base_port,
             timeout=manifest.get("reconfigure_timeout", 1800),
             resident_config=manifest.get("resident_scheduler"),
+            min_concurrency_ratio=positive(manifest.get("min_concurrency_ratio", 1.0), "min_concurrency_ratio"),
         )
         controller = Controller(policy, backend, output, started=started_monotonic)
         defaults = {**manifest, "hardware_gpus": required, "started_unix": started_unix}

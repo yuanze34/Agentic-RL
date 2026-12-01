@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import random
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
@@ -12,11 +13,18 @@ import ray
 import torch
 from omegaconf import open_dict
 
+from verl.experimental.elastic.rollout_migration import (
+    MigrationConfig,
+    MigrationController,
+    MigrationLLMServerClient,
+    MigrationLoadBalancer,
+)
 from verl.experimental.elastic.storage import read_json, write_json
 from verl.trainer.ppo.utils import Role
 from verl.trainer.ppo.v1.trainer_base import register_trainer
 from verl.trainer.ppo.v1.trainer_separate_async import PPOTrainerSeparateAsync
 from verl.trainer.ppo.v1.trainer_weave import PPOTrainerWeaveSeparate
+from verl.workers.rollout.llm_server import LLMServerManager
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +47,16 @@ class PPOTrainerElasticSeparate(PPOTrainerWeaveSeparate):
     """Reuse phase/resource primitives without changing the WEAVE baseline."""
 
     _deferred_tenant_weight_sync = False
+
+    @staticmethod
+    def _migration_config(config) -> MigrationConfig:
+        v1 = config.trainer.v1
+        migration = v1.elastic.get("migration")
+        if migration is None:
+            migration = v1.get("weave", {}).get("migration", {})
+        if not isinstance(migration, Mapping):
+            raise ValueError("Elastic migration must be a mapping")
+        return MigrationConfig(**dict(migration))
 
     def __init__(self, config):
         elastic = config.trainer.v1.elastic
@@ -74,6 +92,41 @@ class PPOTrainerElasticSeparate(PPOTrainerWeaveSeparate):
         for role in (Role.ActorRolloutRef, Role.ActorRollout):
             if role in self.role_worker_mapping:
                 self.role_worker_mapping[role] = ray.remote(ElasticDetachActorWorker)
+
+    def _create_standalone_server_manager(self, start_rank: int) -> LLMServerManager:
+        weave = self.config.trainer.v1.weave
+        return LLMServerManager.create(
+            config=self.config,
+            start_rank=start_rank,
+            shared_placement_group=str(weave.gen_placement_group),
+            shared_placement_group_id=(
+                str(weave.gen_placement_group_id) if weave.gen_placement_group_id is not None else None
+            ),
+            max_tenants_per_gpu=int(weave.max_tenants_per_gpu),
+            replica_name_suffix=str(weave.job_name),
+            load_balancer_cls=MigrationLoadBalancer,
+            shared_replica_placements=list(weave.gen_replica_placements),
+        )
+
+    def get_llm_client(self):
+        return self.standalone_server_manager.get_client(client_cls=MigrationLLMServerClient)
+
+    def _weave_start_migration(self):
+        self._weave_migration = MigrationController(
+            self.weave_client,
+            self.standalone_server_manager,
+            self.standalone_checkpoint_manager,
+            self._weave_active_gen_workers,
+            self._weave_migration_config,
+        )
+        self._weave_migration.start()
+
+    def _weave_finish_migration(self, *, abort: bool = False):
+        if self._weave_migration is not None:
+            try:
+                self._weave_active_gen_workers = self._weave_migration.finish(abort=abort)
+            finally:
+                self._weave_migration = None
 
     def _state(self, status: str, *, step: int, checkpoint: str | None = None) -> None:
         write_json(
@@ -140,12 +193,19 @@ class PPOTrainerElasticSeparate(PPOTrainerWeaveSeparate):
             logger.info("ELASTIC paused at step %s: %s", self.global_steps - 1, self._pause_checkpoint)
             return None
         except BaseException:
-            self.weave_client.crash()
+            self._stop_failed_rollout()
             self._state("failed", step=max(0, self.global_steps - 1))
             raise
         self.weave_client.complete()
         self._state("completed", step=self.total_training_steps)
         return result
+
+    def _stop_failed_rollout(self):
+        self.weave_client.crash()
+        try:
+            self._weave_finish_migration(abort=True)
+        except Exception:
+            logger.exception("Failed to stop rollout migration after trainer failure")
 
     def _save_checkpoint(self) -> str:
         step = self.global_steps
