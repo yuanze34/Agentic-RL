@@ -39,14 +39,18 @@ The audit field `prediction_options` identifies runs with any experimental optio
 * `tail_progress`: Enables phase reports even in `profile` mode. During rollout the
 	replay buffer reports sampleable prompt groups versus the target; during the
 	final actor update the leading FSDP rank reports completed mini-batches across
-	epochs. With a partial count, extrapolate the observed rate, reserving at least
-	one average unit or the time since the last completion, whichever is longer.
-	These units are not equal FLOPs. When no partial count is available (including
-	sync), use the mean remaining time among the last 32 same-task, same-stage,
-	same-DP durations that exceeded the elapsed time. With no such sample, use the
-	nominal residual with a floor of 25% of the larger of elapsed and nominal time
-	(at least 1 ms). This is an overrun heuristic, not a latency bound. Candidate
-	and baseline share the `residual_seconds` estimate.
+	epochs. Because rollout prompt groups decode in parallel, rollout stays on
+	`max(0, duration - elapsed)` until `elapsed >= 0.8 * duration` or `done / total >= 0.75`,
+	and only extrapolates from the work count once `done / total >= 0.75`. For
+	serial training mini-batches or tail rollout counts, extrapolate the observed
+	rate, reserving at least one average unit or the time since the last completion,
+	whichever is longer. These units are not equal FLOPs. When no eligible count is
+	available (including sync or late rollout with `< 75%` done), use the mean
+	remaining time among the last 32 same-task, same-stage, same-DP durations that
+	exceeded the elapsed time. With no such sample, use the nominal residual with a
+	floor of 25% of the larger of elapsed and nominal time (at least 1 ms). This is
+	an overrun heuristic, not a latency bound. Candidate and baseline share the
+	`residual_seconds` estimate.
 * `online_ewma`: At step boundaries, update the measured stage's duration as
 	`alpha * observation + (1 - alpha) * previous`, initialized from the manifest.
 	Samples cover active lease time, excluding queue waits. Histories are separate

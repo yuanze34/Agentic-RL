@@ -59,8 +59,12 @@ def held_pools(stage, active):
     return (stage,) if active else ()
 
 
-def residual_seconds(duration, elapsed, samples, work):
-    if work is not None:
+def residual_seconds(duration, elapsed, samples, work, stage=None):
+    # Rollout prompt groups decode in parallel; gate linear work extrapolation to the tail.
+    gen_tail = work is not None and work[1] > 0 and work[0] / work[1] >= 0.75
+    if stage == "gen" and not gen_tail and elapsed < 0.8 * duration:
+        return max(0.0, duration - elapsed)
+    if work is not None and (stage != "gen" or gen_tail):
         done, total, age, silent = work
         if 0 < done < total:
             per_unit = (age - silent) / done
@@ -312,7 +316,9 @@ class ResidentPolicy:
                 work = raw["done"], raw["total"], now - raw["start"], now - raw["at"]
             slots = allocations[peer]
             duration = stage_cost(self.tasks[peer], stage, slots, self.estimates)
-            residuals[peer] = residual_seconds(duration, elapsed, self.samples[(peer, *stage_key(stage, slots))], work)
+            residuals[peer] = residual_seconds(
+                duration, elapsed, self.samples[(peer, *stage_key(stage, slots))], work, stage=stage
+            )
         return residuals
 
     def _admit(self, name):

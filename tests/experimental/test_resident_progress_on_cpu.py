@@ -32,6 +32,11 @@ class ResidentProgressTest(unittest.TestCase):
         self.assertGreater(residual_seconds(8, 9, [], None), 0)
         self.assertEqual(residual_seconds(8, 9, [], (2, 4, 9, 1)), 7)
         self.assertGreater(residual_seconds(8, 20, [], (2, 4, 20, 12)), 0)
+        # Parallel rollout stays on profile residual before the tail and skips early-count extrapolation.
+        self.assertAlmostEqual(residual_seconds(36.6, 8.6, [], (1, 16, 8.6, 0.2), stage="gen"), 28.0)
+        self.assertEqual(residual_seconds(36.6, 20.0, [], (12, 16, 20.0, 2.0), stage="gen"), 4.0)
+        self.assertEqual(residual_seconds(40.0, 35.0, [30.0, 45.0, 55.0], (2, 16, 35.0, 1.0), stage="gen"), 15.0)
+        self.assertEqual(residual_seconds(8, 2, [], (1, 4, 2, 0), stage="train"), 6.0)
 
     def test_resize_leases(self):
         tasks = {name: Task.parse(profile(name), command=["resident"]) for name in ("a", "b")}
