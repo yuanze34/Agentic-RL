@@ -109,7 +109,15 @@ def forecast(
                     raise ValueError("Conflicting resident progress leases")
                 owners[pool][slot] = name
         if active:
-            running[name] = now + (residuals or {}).get(name, max(0.0, phase_seconds(name) - elapsed))
+            rem = (residuals or {}).get(name, max(0.0, phase_seconds(name) - elapsed))
+            if (
+                resize is not None
+                and stage == "gen"
+                and any(owners["gen"].get(slot) == name for slot in allocation[resize[0]]["gen"])
+            ):
+                # Waiting on an active rollout while holding train slots exposes the cluster to gen tail risk.
+                rem += 0.25 * max(phase_seconds(name), elapsed)
+            running[name] = now + rem
     while len(completed) < len(names):
         candidates = sorted(
             (name for name in names if name not in completed and name not in running and name not in blocked),
@@ -269,12 +277,14 @@ class ResidentPolicy:
             ):
                 progress[peer] = (report["stage"], report["active"], now - report["since"])
         occupied = {("train", slot) for slot in allocations[name]["train"]} if self.overlap else set()
-        for peer, (stage, active, _) in progress.items():
-            held = {(pool, slot) for pool in held_pools(stage, active) for slot in allocations[peer][pool]}
+        consistent = {}
+        for peer, state in progress.items():
+            held = {(pool, slot) for pool in held_pools(state[0], state[1]) for slot in allocations[peer][pool]}
             if held & occupied:
-                return {}
+                continue
             occupied.update(held)
-        return progress
+            consistent[peer] = state
+        return consistent
 
     def _observe(self, name, packet):
         slots = packet.get("sample_slots")

@@ -60,7 +60,12 @@ The audit field `prediction_options` identifies runs with any experimental optio
 * `overlap_resize`: Model the resizing task holding its previous training slots
 	while waiting for both target leases. During reconfiguration admitted peers
 	may advance on nonconflicting slots. New peers wait for the resize to finish.
-	This changes the simulation only, not real GPU ownership or safe boundaries.
+	If an active rollout peer currently holds a target rollout slot, add a 25%
+	tail-risk wait buffer (`0.25 * max(duration, elapsed)`) to avoid optimistically
+	holding training slots while waiting on a long-tail generation; stale peer
+	reports that conflict with held training slots are dropped individually instead
+	of discarding all peer snapshots. This changes the simulation only, not real
+	GPU ownership or safe boundaries.
 
 Compare measured makespan, deadline/SLO violations and resize counts as well as
 ETA error. A trace contains only the outcome of the selected allocation; use

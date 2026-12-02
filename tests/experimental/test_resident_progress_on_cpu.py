@@ -46,7 +46,30 @@ class ResidentProgressTest(unittest.TestCase):
             self.assertEqual(forecast(tasks, steps, slots, overhead=5, resize=resize).completion["b"], finish)
         slots["b"]["gen"] = [0]
         result = forecast(tasks, steps, slots, overhead=5, resize=("a", [0], []), progress={"b": ("gen", True, 2)})
-        self.assertEqual(result.completion["a"], 24)
+        self.assertEqual(result.completion["a"], 25.25)
+
+    def test_overlap_drops_only_conflicting_peer(self):
+        storage = Storage()
+        policy = ResidentPolicy(
+            dict(mode="benefit", prediction_mode="task_progress", overlap_resize=True,
+                 jobs=[profile("a"), profile("b"), profile("c")]),
+            storage,
+        )
+        policy.admitted.update(["a", "b", "c"])
+        allocations = {
+            "a": {"gen": [0], "train": [0]},
+            "b": {"gen": [1], "train": [0]},
+            "c": {"gen": [1], "train": [1]},
+        }
+        storage["b:resident:progress"] = json.dumps(
+            dict(revision="r", step=2, stage="train", active=True, since=95, allocation=allocations["b"])
+        )
+        storage["c:resident:progress"] = json.dumps(
+            dict(revision="r", step=2, stage="gen", active=True, since=96, allocation=allocations["c"])
+        )
+        with patch("time.time", return_value=100):
+            progress = policy._peer_progress("a", "r", {"a": 1, "b": 1, "c": 1}, allocations)
+        self.assertEqual(progress, {"c": ("gen", True, 4)})
 
     def test_option_matrix(self):
         for tail, ewma, overlap in product((False, True), repeat=3):
